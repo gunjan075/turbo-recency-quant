@@ -1,0 +1,38 @@
+# TurboQuant Default Configuration
+# Zone boundaries and quantization parameters
+
+[model]
+name = "Llama-2-7B"
+n_layers = 32
+n_heads = 32
+head_dim = 128
+max_seq_len = 131072
+
+[zones]
+hot_size = 128       # FP16 recent tokens
+warm_size = 256      # INT8 tokens
+cool_size = 512      # INT4 tokens
+# Everything else = COLD (INT2)
+
+[sink_guard]
+n_static_sinks = 4
+enable_dynamic = true
+attention_threshold = 0.05
+min_layer_agreement = 0.5
+max_sink_tokens = 16
+
+[quantization]
+symmetric = false
+per_channel_keys = true
+per_token_values = true
+outlier_threshold = 6.0
+use_dense_sparse = true
+sparse_ratio = 0.01
+group_size = 128
+
+[progressive_decay]
+enable = true
+transition_window = 16
+
+[requantization]
+interval = 64  # Requantize every N tokens

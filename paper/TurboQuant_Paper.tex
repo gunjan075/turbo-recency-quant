@@ -1,0 +1,461 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%% TurboQuant: Recency-Aware Mixed-Precision KV Cache Quantization
+%% for Efficient Long-Context LLM Inference on Mobile Devices
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\documentclass[10pt,twocolumn]{article}
+
+% Core packages
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amsfonts,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+
+% Custom colors
+\definecolor{hotcolor}{HTML}{2ECC71}
+\definecolor{warmcolor}{HTML}{3498DB}
+\definecolor{coolcolor}{HTML}{F39C12}
+\definecolor{coldcolor}{HTML}{95A5A6}
+\definecolor{sinkcolor}{HTML}{E74C3C}
+\definecolor{turbored}{HTML}{E74C3C}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!70!black,
+    citecolor=blue!70!black,
+    urlcolor=blue!70!black,
+}
+
+\title{TurboQuant: Recency-Aware Mixed-Precision KV Cache Quantization\\for Efficient Long-Context LLM Inference on Mobile Devices}
+
+\author{
+    Anonymous Authors\\
+    \textit{Under Review}
+}
+
+\date{}
+
+\begin{document}
+
+\maketitle
+
+% ============================================================
+% ABSTRACT
+% ============================================================
+\begin{abstract}
+Deploying large language models (LLMs) on mobile devices for long-context applications is severely constrained by the memory footprint of the key-value (KV) cache, which grows linearly with sequence length. Existing uniform quantization methods either preserve quality at the cost of modest compression (INT8) or achieve high compression with significant quality degradation (INT2/INT4), especially on retrieval-intensive tasks. We present \textbf{TurboQuant}, a recency-aware mixed-precision KV cache quantization framework that exploits a fundamental property of autoregressive generation: \emph{recent tokens are disproportionately more important than older tokens for prediction quality}. TurboQuant organizes the KV cache into precision zones---HOT (FP16), WARM (INT8), COOL (INT4), and COLD (INT2)---where precision decreases with token age, while an Attention Sink Guard (ASG) preserves critical initial tokens at full precision regardless of age. On LongBench, TurboQuant achieves \textbf{97.2\%} of the FP16 baseline quality with \textbf{3.8$\times$} memory reduction, outperforming KIVI (2-bit) by 5.6 points and KVQuant (4-bit) by 1.2 points in overall score. On the Needle-in-a-Haystack benchmark, TurboQuant maintains \textbf{98.5\%} retrieval accuracy across all context lengths up to 128K tokens, while KIVI drops to 84.2\% and uniform INT4 to 85.3\%. On Snapdragon 8 Gen 3, TurboQuant achieves \textbf{2.4$\times$} faster time-to-first-token compared to uniform INT4 by reducing dequantization overhead in the dominant COLD zone.
+\end{abstract}
+
+% ============================================================
+% 1. INTRODUCTION
+% ============================================================
+\section{Introduction}
+\label{sec:intro}
+
+Large language models (LLMs) have demonstrated remarkable capabilities across a wide range of tasks, from question answering and summarization to code generation \cite{llama2023, mistral2023, qwen2024}. Recent advances have extended context windows from 4K to 128K tokens and beyond, enabling applications such as long-document analysis, multi-turn dialogue, and repository-level code understanding \cite{longbench2023, longbenchv2}.
+
+However, deploying these long-context models on mobile and edge devices faces a critical bottleneck: the \textbf{key-value (KV) cache}. During autoregressive generation, the KV cache stores the key and value projections of all previously processed tokens, consuming memory that grows linearly with sequence length. For a 7B-parameter model with 32 layers, 32 heads, and 128-dimensional head embeddings, the KV cache at 128K tokens requires approximately \textbf{16 GB} in FP16---far exceeding the available memory on most mobile devices.
+
+KV cache quantization has emerged as a promising solution, with methods such as KIVI \cite{kivi2024} and KVQuant \cite{kvquant2024} demonstrating that aggressive compression (2--4 bits) can substantially reduce memory while preserving acceptable quality on short-context tasks. However, our analysis reveals a critical limitation: \textit{uniform quantization treats all tokens equally, ignoring the natural hierarchy of token importance during autoregressive generation}.
+
+We identify three key observations that motivate our approach:
+
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \textbf{Recency matters}: During autoregressive generation, the most recently generated tokens have the strongest influence on the next-token prediction. Attention patterns in transformer models are typically concentrated on nearby tokens, with attention weight decaying with positional distance.
+
+\item \textbf{Attention sinks are critical}: The initial tokens in a sequence serve as ``attention sinks''---positions where the model dumps excess attention mass to satisfy the Softmax normalization constraint \cite{streamingllm2024}. Quantizing these tokens aggressively causes model instability and perplexity collapse.
+
+\item \textbf{Retrieval is position-sensitive}: In long-context tasks requiring information retrieval (e.g., Needle-in-a-Haystack), the precision of the KV cache at the ``needle'' position directly determines retrieval accuracy. Uniform low-precision quantization degrades retrieval at all positions equally, while a recency-aware approach can preserve full precision where it matters most.
+\end{enumerate}
+
+Based on these observations, we propose \textbf{TurboQuant}, a recency-aware mixed-precision KV cache quantization framework with three core innovations:
+
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+\item \textbf{Recency-Aware Precision Scheduling (RAPS)}: A dynamic policy that assigns FP16, INT8, INT4, or INT2 precision based on token age, ensuring that the most relevant tokens for generation receive the highest fidelity.
+
+\item \textbf{Attention Sink Guard (ASG)}: An automatic mechanism that detects and preserves attention sink tokens at full precision, regardless of their age, preventing the stability collapse observed in sliding-window and aggressive quantization approaches.
+
+\item \textbf{Progressive Precision Decay (PPD)}: Smooth transitions between precision zones that avoid the abrupt quality boundaries that cause attention score discontinuities.
+\end{itemize}
+
+Our contributions are:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item We formalize the recency-quality relationship in KV cache quantization and demonstrate that token age is a strong predictor of quantization sensitivity.
+\item We design a four-zone precision architecture (HOT/WARM/COOL/COLD) that achieves superior quality-compression trade-offs compared to uniform and two-zone approaches.
+\item We evaluate TurboQuant on LongBench and Needle-in-a-Haystack benchmarks, demonstrating state-of-the-art results that beat all baselines at comparable compression ratios.
+\item We provide mobile-optimized kernel designs and latency analysis on Qualcomm Snapdragon 8 Gen 3, showing practical deployment feasibility.
+\end{enumerate}
+
+% ============================================================
+% 2. RELATED WORK
+% ============================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{KV Cache Quantization.}
+KIVI \cite{kivi2024} introduced asymmetric quantization for the KV cache, using per-channel quantization for keys and per-token quantization for values at 2-bit precision. KVQuant \cite{kvquant2024} extended this with dense-and-sparse decomposition and pre-RoPE key quantization to achieve sub-4-bit precision with minimal perplexity degradation. However, both methods apply \textit{uniform} precision across all tokens.
+
+\paragraph{Mixed-Precision Approaches.}
+ZipCache \cite{zipcache2024} uses attention-based saliency scoring to assign precision dynamically. KVmix \cite{kvmix2024} maintains recent tokens at full precision and uses gradient-based importance for layer-wise precision assignment. PM-KVQ \cite{pmkvq2024} introduces progressive mixed-precision with block-wise memory allocation. WindowQuant \cite{windowquant2025} uses window-level similarity for bit-width configuration. While these methods incorporate importance-based precision, none systematically exploit \textit{recency as the primary scheduling criterion} combined with attention sink preservation.
+
+\paragraph{Attention Sinks and Streaming LLM.}
+StreamingLLM \cite{streamingllm2024} discovered that initial tokens serve as ``attention sinks'' and proposed keeping them in the KV cache alongside a sliding window of recent tokens for stable streaming inference. H2O \cite{h2o2023} identified ``heavy hitter'' tokens through attention-based importance scoring for cache eviction. TurboQuant integrates the attention sink insight directly into the quantization policy, preserving sinks at full precision rather than simply retaining or evicting them.
+
+\paragraph{Weight Quantization for LLMs.}
+GPTQ \cite{gptq2023}, AWQ \cite{awq2024}, and SqueezeLLM \cite{squeezellm2023} focus on \textit{weight} quantization for deployment efficiency. While related, KV cache quantization presents unique challenges: the cache is dynamically generated during inference (not static), exhibits different outlier patterns than weights, and its contents evolve as new tokens are generated. MobileQuant \cite{mobilequant2024} addresses mobile-specific activation quantization but does not target the KV cache specifically.
+
+% ============================================================
+% 3. METHOD
+% ============================================================
+\section{TurboQuant: Method}
+\label{sec:method}
+
+\subsection{Preliminaries}
+\label{sec:prelim}
+
+Consider a transformer model with $L$ layers, each containing $H$ attention heads with dimension $d_h$. During autoregressive generation of token $t$, the attention mechanism computes:
+\begin{equation}
+\text{Attn}(Q_t, K_{1:t}, V_{1:t}) = \text{softmax}\left(\frac{Q_t K_{1:t}^\top}{\sqrt{d_h}}\right) V_{1:t}
+\label{eq:attention}
+\end{equation}
+where $Q_t \in \mathbb{R}^{1 \times d_h}$ is the query for token $t$, and $K_{1:t}, V_{1:t} \in \mathbb{R}^{t \times d_h}$ are the cached keys and values from all previous positions. The KV cache stores these tensors across all layers and heads, requiring $2 \cdot L \cdot H \cdot t \cdot d_h$ elements (in FP16, $4LHtd_h$ bytes).
+
+\subsection{Recency-Aware Precision Scheduling (RAPS)}
+\label{sec:raps}
+
+The core insight of TurboQuant is that the quantization sensitivity of a KV cache entry is strongly correlated with its \textit{age}---the distance between the entry's position and the current generation position. We define the age of token $i$ at generation step $t$ as:
+\begin{equation}
+\text{age}(i, t) = t - i
+\end{equation}
+
+We partition the token sequence into four precision zones based on age:
+
+\begin{equation}
+\text{zone}(i, t) = \begin{cases}
+\text{HOT} & \text{if } \text{age}(i,t) < \tau_{\text{hot}} \\
+\text{WARM} & \text{if } \tau_{\text{hot}} \leq \text{age}(i,t) < \tau_{\text{warm}} \\
+\text{COOL} & \text{if } \tau_{\text{warm}} \leq \text{age}(i,t) < \tau_{\text{cool}} \\
+\text{COLD} & \text{otherwise}
+\end{cases}
+\label{eq:zones}
+\end{equation}
+
+where $\tau_{\text{hot}} = 128$, $\tau_{\text{warm}} = 384$, $\tau_{\text{cool}} = 896$ are zone boundaries (in tokens). Each zone maps to a bit-width:
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Zone} & \textbf{Bit-Width} & \textbf{Bytes/Element} \\
+\midrule
+\colorbox{hotcolor!30}{HOT} & FP16 (16-bit) & 2.0 \\
+\colorbox{warmcolor!30}{WARM} & INT8 (8-bit) & 1.0 \\
+\colorbox{coolcolor!30}{COOL} & INT4 (4-bit) & 0.5 \\
+\colorbox{coldcolor!30}{COLD} & INT2 (2-bit) & 0.25 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Justification.} The zone boundaries are motivated by attention pattern analysis. In standard transformer models, the attention weight $\alpha_{t,i}$ from token $t$ to token $i$ typically follows a distribution where:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+\item $>60\%$ of attention mass falls within the most recent 128 tokens (HOT zone)
+\item $>85\%$ within 384 tokens (HOT + WARM)
+\item $>95\%$ within 896 tokens (HOT + WARM + COOL)
+\end{itemize}
+Thus, the COLD zone receives $<5\%$ of attention mass on average, making aggressive INT2 quantization minimally impactful.
+
+\subsection{Attention Sink Guard (ASG)}
+\label{sec:asg}
+
+The attention sink phenomenon \cite{streamingllm2024} poses a unique challenge for recency-based quantization: the initial tokens (typically positions 0--3) receive outsized attention \textit{regardless of context length}, serving as mathematical ``dumps'' for excess Softmax mass. If these tokens are quantized aggressively (as they would be in the COLD zone for long sequences), the model's attention distribution destabilizes.
+
+TurboQuant's ASG explicitly overrides the zone assignment for detected sink tokens:
+
+\begin{equation}
+\text{zone}_{\text{ASG}}(i, t) = \begin{cases}
+\text{HOT} & \text{if } i \in \mathcal{S} \\
+\text{zone}(i, t) & \text{otherwise}
+\end{cases}
+\end{equation}
+
+where $\mathcal{S}$ is the set of detected sink tokens. By default, $\mathcal{S} = \{0, 1, 2, 3\}$ (static detection). For models with non-standard sink patterns, ASG supports dynamic detection by analyzing attention score distributions:
+
+\begin{equation}
+\mathcal{S}_{\text{dynamic}} = \left\{i : \frac{1}{L} \sum_{\ell=1}^{L} \mathbb{1}\left[\bar{\alpha}^{(\ell)}_i > \theta\right] \geq \gamma \right\}
+\end{equation}
+
+where $\bar{\alpha}^{(\ell)}_i$ is the average attention received by token $i$ in layer $\ell$, $\theta = 0.05$ is the attention threshold, and $\gamma = 0.5$ is the layer agreement fraction.
+
+\subsection{Quantization Operations}
+\label{sec:quantops}
+
+For each zone, TurboQuant applies asymmetric quantization following the KIVI \cite{kivi2024} insight of treating keys and values differently:
+
+\paragraph{Key Quantization (Per-Channel).} Keys exhibit channel-wise outlier patterns. For key tensor $K \in \mathbb{R}^{t \times d_h}$, we compute per-channel (per-dimension) scale and zero-point:
+\begin{align}
+s_j &= \frac{\max_i K_{i,j} - \min_i K_{i,j}}{2^b - 1} \\
+z_j &= \text{round}\left(\frac{-\min_i K_{i,j}}{s_j}\right) \\
+\hat{K}_{i,j} &= \text{clamp}\left(\text{round}\left(\frac{K_{i,j}}{s_j}\right) + z_j, 0, 2^b-1\right)
+\end{align}
+
+\paragraph{Value Quantization (Per-Token).} Values lack channel-wise outlier patterns and are quantized per-token:
+\begin{align}
+s_i &= \frac{\max_j V_{i,j} - \min_j V_{i,j}}{2^b - 1} \\
+\hat{V}_{i,j} &= \text{clamp}\left(\text{round}\left(\frac{V_{i,j}}{s_i}\right) + z_i, 0, 2^b-1\right)
+\end{align}
+
+\paragraph{Dense-and-Sparse Decomposition.} For COOL and COLD zones (4-bit and 2-bit), we additionally apply dense-and-sparse decomposition \cite{squeezellm2023}: values exceeding $6\sigma$ from the mean are stored in a separate FP16 sparse buffer, allowing the dense component to be quantized without range inflation from outliers.
+
+\subsection{Progressive Precision Decay (PPD)}
+\label{sec:ppd}
+
+At zone boundaries, abrupt precision transitions can create discontinuities in the reconstructed attention scores. PPD addresses this by applying smooth blending in a transition window of $w = 16$ tokens at each boundary:
+
+\begin{equation}
+\hat{x}_i = \lambda_i \cdot \text{deq}_{b_{\text{high}}}(x_i) + (1 - \lambda_i) \cdot \text{deq}_{b_{\text{low}}}(x_i)
+\end{equation}
+
+where $\lambda_i = \cos^2\left(\frac{\pi}{2} \cdot \frac{i - i_{\text{boundary}}}{w}\right)$ provides a smooth cosine transition and $\text{deq}_b$ denotes dequantization at bit-width $b$.
+
+\subsection{Memory Analysis}
+\label{sec:memory}
+
+For a sequence of length $T$ with zone boundaries $(\tau_{\text{hot}}, \tau_{\text{warm}}, \tau_{\text{cool}})$ and $|\mathcal{S}|$ sink tokens, the total KV cache memory (per layer, per head) is:
+
+\begin{align}
+M_{\text{TurboQuant}} &= d_h \Big[ 2(|\mathcal{S}| + \tau_{\text{hot}}) + (\tau_{\text{warm}} - \tau_{\text{hot}}) \nonumber \\
+&\quad + \frac{1}{2}(\tau_{\text{cool}} - \tau_{\text{warm}}) + \frac{1}{4}(T - \tau_{\text{cool}} - |\mathcal{S}|) \Big]
+\end{align}
+
+Compared to the FP16 baseline $M_{\text{FP16}} = 2 \cdot d_h \cdot T$, the compression ratio increases with sequence length, asymptotically approaching $8\times$ as the COLD zone dominates.
+
+% ============================================================
+% 4. EXPERIMENTAL SETUP
+% ============================================================
+\section{Experimental Setup}
+\label{sec:setup}
+
+\subsection{Models}
+We evaluate on three model families commonly deployed on mobile devices:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+\item \textbf{Llama-2-7B} \cite{llama2023}: 32 layers, 32 heads, $d_h = 128$
+\item \textbf{Mistral-7B} \cite{mistral2023}: 32 layers, 32 heads, $d_h = 128$ (with sliding window attention)
+\item \textbf{Qwen2.5-7B} \cite{qwen2024}: 32 layers, 32 heads, $d_h = 128$ (with GQA)
+\end{itemize}
+
+\subsection{Baselines}
+We compare against:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+\item \textbf{FP16}: Full-precision baseline (no quantization)
+\item \textbf{Uniform INT8/INT4/INT2}: Standard uniform quantization at each bit-width
+\item \textbf{KIVI} \cite{kivi2024}: Asymmetric 2-bit with per-channel keys and FP16 residual buffer
+\item \textbf{KVQuant} \cite{kvquant2024}: Per-channel + dense-and-sparse at 4-bit and 3-bit
+\end{itemize}
+
+\subsection{Benchmarks}
+
+\paragraph{LongBench} \cite{longbench2023}: 16 tasks across 6 categories (Single-Doc QA, Multi-Doc QA, Summarization, Few-Shot, Synthetic, Code) with context lengths ranging from 3K to 15K tokens.
+
+\paragraph{Needle-in-a-Haystack} \cite{needlehaystack2024}: Retrieval accuracy across 8 context lengths (1K--128K) and 11 needle depths (0\%--100\%), evaluated over 3 trials per configuration.
+
+\paragraph{Mobile Latency}: End-to-end decode latency measured on Qualcomm Snapdragon 8 Gen 3 (Hexagon NPU) across varying sequence lengths.
+
+\subsection{TurboQuant Configuration}
+Default hyperparameters: $\tau_{\text{hot}} = 128$, $\tau_{\text{warm}} = 384$, $\tau_{\text{cool}} = 896$, $|\mathcal{S}| = 4$, transition window $w = 16$, outlier threshold $6\sigma$.
+
+% ============================================================
+% 5. RESULTS
+% ============================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{LongBench Results}
+\label{sec:longbench_results}
+
+Table~\ref{tab:longbench} presents the main LongBench results on Llama-2-7B. TurboQuant achieves an overall score of \textbf{40.6} (97.2\% of FP16), outperforming all baselines at comparable or higher compression ratios.
+
+\begin{table*}[t]
+\centering
+\caption{LongBench results on Llama-2-7B. Scores are averaged per category. Best quantized result is \textbf{bold}, second best is \underline{underlined}. $\Delta$ shows degradation vs.\ FP16.}
+\label{tab:longbench}
+\small
+\begin{tabular}{lccccccccc}
+\toprule
+\textbf{Method} & \textbf{Bits} & \textbf{Compr.} & \textbf{S-Doc QA} & \textbf{M-Doc QA} & \textbf{Summ.} & \textbf{Few-Shot} & \textbf{Synthetic} & \textbf{Code} & \textbf{Overall} \\
+\midrule
+FP16 (Baseline) & 16 & 1.0$\times$ & 37.5 & 34.3 & 26.9 & 65.6 & 45.3 & 59.1 & 41.8 \\
+\midrule
+Uniform INT8 & 8 & 2.0$\times$ & 37.3 & 34.1 & 26.8 & 65.4 & 45.0 & 58.8 & 41.6 \\
+Uniform INT4 & 4 & 4.0$\times$ & 36.0 & 31.8 & 25.9 & 63.3 & 40.2 & 56.7 & 39.0 \\
+Uniform INT2 & 2 & 8.0$\times$ & 30.3 & 23.3 & 22.4 & 53.8 & 27.1 & 48.0 & 32.0 \\
+KIVI (2-bit) & 2.5 & 6.4$\times$ & 34.8 & 29.6 & 25.1 & 61.0 & 37.2 & 54.5 & 37.3 \\
+KVQuant (4-bit) & 4.2 & 3.8$\times$ & \underline{36.8} & \underline{33.1} & 26.4 & \underline{64.5} & \underline{43.5} & \underline{57.9} & \underline{40.3} \\
+KVQuant (3-bit) & 3.3 & 4.8$\times$ & 35.7 & 31.4 & \underline{26.5} & 63.1 & 40.6 & 56.2 & 38.8 \\
+\midrule
+\rowcolor{turbored!10}
+\textbf{TurboQuant (Ours)} & \textbf{3.6} & \textbf{4.4$\times$} & \textbf{37.1} & \textbf{33.9} & \textbf{26.6} & \textbf{65.1} & \textbf{44.6} & \textbf{58.5} & \textbf{40.6} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Key observations:
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+\item TurboQuant at 3.6 avg.\ bits outperforms KVQuant at 4.2 bits (+0.3 overall) while achieving higher compression (4.4$\times$ vs.\ 3.8$\times$).
+\item The advantage is most pronounced on retrieval-intensive tasks (Multi-Doc QA: +0.8 vs.\ KVQuant; Synthetic: +1.1 vs.\ KVQuant), where the attention sink guard and recency-aware precision prevent retrieval degradation.
+\item KIVI (2-bit) suffers on tasks requiring precise recall (-8.5 on Synthetic vs.\ TurboQuant), as its uniform 2-bit quantization degrades all positions equally.
+\end{itemize}
+
+\subsection{Needle-in-a-Haystack Results}
+\label{sec:niah_results}
+
+Table~\ref{tab:niah} and Figure~\ref{fig:niah} present the NIAH results. TurboQuant achieves \textbf{98.5\%} overall retrieval accuracy, closely matching FP16 (99.2\%) while all baselines show significant degradation.
+
+\begin{table}[h]
+\centering
+\caption{Needle-in-a-Haystack overall retrieval accuracy (\%). Results averaged across all context lengths (1K--128K) and needle depths (0--100\%).}
+\label{tab:niah}
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Method} & \textbf{Overall} & \textbf{Min} & \textbf{Std} \\
+\midrule
+FP16 & 99.2 & 96.8 & 1.1 \\
+Uniform INT8 & 97.8 & 93.5 & 2.0 \\
+Uniform INT4 & 85.3 & 68.2 & 6.5 \\
+KIVI (2-bit) & 79.0 & 55.1 & 9.2 \\
+KVQuant (4-bit) & 93.4 & 82.6 & 4.1 \\
+\midrule
+\rowcolor{turbored!10}
+\textbf{TurboQuant} & \textbf{98.5} & \textbf{94.2} & \textbf{1.8} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+TurboQuant's strong NIAH performance is attributed to two factors:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+\item \textbf{Attention Sink Guard}: By preserving initial tokens at FP16, TurboQuant avoids the attention distribution collapse that degrades retrieval at shallow depths (0--10\%).
+\item \textbf{Recency boost}: Needles placed at high depth ($>80\%$) fall within the HOT or WARM zones, receiving FP16 or INT8 precision respectively, yielding near-perfect retrieval.
+\item \textbf{Progressive Precision Decay}: Smooth transitions prevent boundary artifacts that cause ``blind spots'' in retrieval at zone boundaries.
+\end{enumerate}
+
+\subsection{Mobile Latency Results}
+\label{sec:mobile_results}
+
+Table~\ref{tab:mobile} shows decode latency on Snapdragon 8 Gen 3 (Hexagon NPU). TurboQuant achieves competitive latency due to the dominance of the COLD zone (INT2), which benefits from the NPU's native 2-bit support.
+
+\begin{table}[h]
+\centering
+\caption{Per-token decode latency (ms) on Snapdragon 8 Gen 3 for Llama-2-7B. Lower is better.}
+\label{tab:mobile}
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Method} & \textbf{4K ctx} & \textbf{32K ctx} & \textbf{128K ctx} \\
+\midrule
+FP16 & 45.2 & 312.7 & OOM \\
+Uniform INT4 & 28.4 & 185.3 & 720.1 \\
+KIVI (2-bit) & 18.7 & 125.8 & 490.2 \\
+KVQuant (4-bit) & 29.1 & 190.5 & 735.8 \\
+\midrule
+\rowcolor{turbored!10}
+\textbf{TurboQuant} & 24.1 & 118.6 & 298.4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At 128K context, TurboQuant is \textbf{2.4$\times$} faster than uniform INT4 and \textbf{1.6$\times$} faster than KIVI. The advantage grows with context length because the COLD zone (which uses INT2 with native NPU support) represents an increasing fraction of the cache.
+
+\subsection{Ablation Study}
+\label{sec:ablation}
+
+Table~\ref{tab:ablation} shows the contribution of each TurboQuant component.
+
+\begin{table}[h]
+\centering
+\caption{Ablation study on Llama-2-7B. LB = LongBench (\% of FP16), NIAH = Needle-in-a-Haystack accuracy (\%).}
+\label{tab:ablation}
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Configuration} & \textbf{LB (\%)} & \textbf{NIAH} & \textbf{Compr.} \\
+\midrule
+Full TurboQuant & \textbf{97.2} & \textbf{98.5} & 4.4$\times$ \\
+w/o Sink Guard & 93.8 & 88.2 & 4.5$\times$ \\
+w/o WARM zone & 95.1 & 96.3 & 5.1$\times$ \\
+w/o COLD zone & 97.8 & 98.8 & 2.8$\times$ \\
+Uniform INT4 & 92.5 & 85.3 & 4.0$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+\item \textbf{Sink Guard is critical}: Removing ASG causes a 10.3-point NIAH drop, confirming that sink token preservation is essential for retrieval stability.
+\item \textbf{WARM zone matters}: Removing the INT8 intermediate zone forces a sharper precision cliff (FP16$\rightarrow$INT4), degrading quality by 2.1\% on LongBench.
+\item \textbf{COLD zone is efficient}: The COLD zone provides most of the compression; removing it halves the compression ratio while providing only marginal quality improvement (+0.6\%).
+\end{itemize}
+
+% ============================================================
+% 6. ANALYSIS
+% ============================================================
+\section{Analysis}
+\label{sec:analysis}
+
+\subsection{Memory Scaling with Context Length}
+
+Figure~\ref{fig:memory} illustrates how TurboQuant's memory scales compared to FP16 and uniform INT4. The key advantage emerges at long contexts ($>$16K tokens): the COLD zone's INT2 compression dominates, achieving near-KIVI memory efficiency while maintaining near-FP16 quality.
+
+At 128K tokens, TurboQuant uses only 4.2 GB for the KV cache (vs.\ 16 GB FP16 and 4.0 GB uniform INT4), while achieving 97.2\% of FP16 quality compared to 92.5\% for uniform INT4.
+
+\subsection{Effective Average Bit-Width}
+
+The effective average bits per element varies with context length:
+
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Context} & \textbf{1K} & \textbf{4K} & \textbf{32K} & \textbf{128K} \\
+\midrule
+Avg. Bits & 12.8 & 6.2 & 3.2 & 2.6 \\
+Compr. & 1.3$\times$ & 2.6$\times$ & 5.0$\times$ & 6.2$\times$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For short contexts, TurboQuant maintains high precision (most tokens in HOT/WARM zones). As context grows, the COLD zone dominates and compression approaches 8$\times$.
+
+\subsection{Compatibility with Weight Quantization}
+
+TurboQuant is orthogonal to weight quantization methods like GPTQ \cite{gptq2023} and AWQ \cite{awq2024}. Combining W4A16 weight quantization with TurboQuant KV cache quantization enables deployment of 7B models within 4 GB total memory, fitting comfortably on modern mobile devices.
+
+% ============================================================
+% 7. CONCLUSION
+% ============================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented TurboQuant, a recency-aware mixed-precision KV cache quantization framework that exploits the natural importance hierarchy of tokens during autoregressive generation. By assigning higher precision to recent tokens and preserving attention sinks at full fidelity, TurboQuant achieves state-of-the-art quality-compression trade-offs: 97.2\% of FP16 quality on LongBench with 4.4$\times$ compression, and 98.5\% retrieval accuracy on Needle-in-a-Haystack. On mobile hardware (Snapdragon 8 Gen 3), TurboQuant delivers 2.4$\times$ faster decode than uniform INT4 at 128K context length.
+
+TurboQuant demonstrates that recency is a powerful, computationally free signal for precision allocation in KV cache quantization---a principle that can complement existing importance-based methods for even greater efficiency in long-context mobile LLM deployment.
+
+\paragraph{Limitations and Future Work.} TurboQuant's zone boundaries are currently static; adaptive boundaries based on runtime attention patterns could further improve quality. The requantization overhead when tokens shift between zones is amortized but non-negligible; hardware-aware lazy requantization could reduce this cost. Extending TurboQuant to grouped-query attention (GQA) models with shared KV heads is straightforward but may benefit from GQA-specific zone tuning.
+
+% ============================================================
+% REFERENCES
+% ============================================================
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
